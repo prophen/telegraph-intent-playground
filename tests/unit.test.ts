@@ -4,7 +4,7 @@ import ts from "typescript";
 import { ask, live } from "../lib/ask";
 import { detail, signal } from "../lib/public";
 import { normalize, starters, url, validate, validKey } from "../lib/model";
-import { reserve, sharedKey } from "../lib/limits";
+import { reserve, sharedKey, visitorEnabled } from "../lib/limits";
 import { snippets } from "../lib/snippets";
 vi.mock("server-only", () => ({}));
 const fake = vi.fn();
@@ -33,6 +33,10 @@ beforeEach(() => {
   vi.stubEnv("VERCEL", "");
   vi.stubEnv("VISITOR_PLATFORM_LIMIT_CONFIRMED", "");
   vi.stubEnv("UPSTASH_REDIS_REST_TOKEN", "");
+  vi.stubEnv("UPSTASH_REDIS_REST_URL", "");
+  vi.stubEnv("KV_REST_API_URL", "");
+  vi.stubEnv("KV_REST_API_TOKEN", "");
+  vi.stubEnv("RATE_LIMIT_SALT", "");
 });
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -345,4 +349,85 @@ it("masks shared payer in serialized ask and signal routes, preserving visitor d
     post(body, "visitor", { "x-visitor-telegraph-key": key }),
   );
   expect((await visitor.json()).upstream).toEqual(reply);
+});
+
+describe("Marketplace Redis", () => {
+  const marketplace = "https://market.upstash.io/";
+  const direct = "https://direct.upstash.io";
+  const visitor = () =>
+    ask(post(body, "visitor", { "x-visitor-telegraph-key": key }));
+  beforeEach(() => {
+    vi.stubEnv("VERCEL", "1");
+    vi.stubEnv("SHARED_DEMO_ENABLED", "false");
+    vi.stubEnv("KV_REST_API_URL", marketplace);
+    vi.stubEnv("KV_REST_API_TOKEN", "market");
+    vi.stubEnv("RATE_LIMIT_SALT", "test");
+  });
+
+  it.each([
+    ["", "", marketplace, "market"],
+    [direct, "", marketplace, "market"],
+    ["", "direct", marketplace, "market"],
+    [direct, "direct", direct, "direct"],
+  ])(
+    "selects a complete pair with direct URL '%s' and token '%s'",
+    async (url, token, endpoint, expected) => {
+      vi.stubEnv("UPSTASH_REDIS_REST_URL", url);
+      vi.stubEnv("UPSTASH_REDIS_REST_TOKEN", token);
+      expect(visitorEnabled()).toBe(true);
+      expect(sharedKey()).toBe("");
+      fake.mockResolvedValueOnce(Response.json({ result: 9 }));
+      await expect(reserve(post(), false)).resolves.toMatchObject({
+        remaining: 9,
+      });
+      expect(fake).toHaveBeenCalledWith(
+        endpoint,
+        expect.objectContaining({
+          redirect: "error",
+          headers: expect.objectContaining({
+            Authorization: "Bearer " + expected,
+          }),
+        }),
+      );
+    },
+  );
+
+  it.each([
+    ["KV_REST_API_URL", "", "UPSTASH_REDIS_REST_URL", direct],
+    ["KV_REST_API_TOKEN", "", "UPSTASH_REDIS_REST_TOKEN", "direct"],
+    ["KV_REST_API_TOKEN", "", "KV_REST_API_READ_ONLY_TOKEN", "readonly"],
+    ["RATE_LIMIT_SALT", " "],
+    ["KV_REST_API_URL", "http://market.upstash.io"],
+    ["KV_REST_API_URL", "https://market.upstash.io.example.org"],
+    ["KV_REST_API_URL", "https://market.upstash.io@other.example"],
+    ["KV_REST_API_URL", "https://market.upstash.io/path"],
+  ])(
+    "rejects invalid %s '%s' even with %s",
+    async (...[name, value, extra, other]) => {
+      vi.stubEnv(name, value);
+      if (extra) vi.stubEnv(extra, other);
+      vi.stubEnv("VISITOR_PLATFORM_LIMIT_CONFIRMED", "true");
+      expect(visitorEnabled()).toBe(false);
+      await expect(visitor()).rejects.toMatchObject({ status: 503 });
+      await expect(reserve(post(), false)).rejects.toMatchObject({
+        status: 503,
+      });
+      expect(fake).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["network failure", undefined, 503],
+    ["HTTP error", Response.json({ result: 9 }, { status: 500 }), 503],
+    ["Redis error", Response.json({ error: "failed" }), 503],
+    ["invalid count", Response.json({ result: 0.5 }), 503],
+    ["quota exhausted", Response.json({ result: -1 }), 429],
+  ] as const)("blocks visitor dispatch on %s", async (_, response, status) => {
+    vi.stubEnv("VISITOR_PLATFORM_LIMIT_CONFIRMED", "true");
+    if (response) fake.mockResolvedValueOnce(response);
+    else fake.mockRejectedValueOnce(Error());
+    await expect(visitor()).rejects.toMatchObject({ status });
+    expect(fake).toHaveBeenCalledTimes(1);
+    expect(fake.mock.calls[0][0]).toBe(marketplace);
+  });
 });
