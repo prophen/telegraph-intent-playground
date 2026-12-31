@@ -5,30 +5,42 @@ import { createHmac, randomUUID } from "node:crypto";
 import { validKey } from "./model";
 import { Problem } from "./public";
 const env = process.env;
-function redisReady() {
-  return Boolean(
-    env.UPSTASH_REDIS_REST_TOKEN &&
-    /^https:\/\/[\w.-]+\.upstash\.io\/?$/.test(
-      env.UPSTASH_REDIS_REST_URL ?? "",
-    ) &&
-    env.RATE_LIMIT_SALT,
-  );
+type RedisConnection = { url: string; token: string };
+function redisConfig() {
+  const pairs = [
+    [env.UPSTASH_REDIS_REST_URL, env.UPSTASH_REDIS_REST_TOKEN],
+    [env.KV_REST_API_URL, env.KV_REST_API_TOKEN],
+  ];
+  for (const [url, token] of pairs) {
+    if (
+      url &&
+      /^https:\/\/[\w.-]+\.upstash\.io\/?$/.test(url) &&
+      token?.trim() &&
+      env.RATE_LIMIT_SALT?.trim()
+    ) {
+      return { url, token };
+    }
+  }
+  // Only an absent configuration can use the non-Redis limits.
+  return pairs.some(([url, token]) => url || token) ? null : undefined;
 }
 function local() {
   return !env.VERCEL && env.NODE_ENV !== "production";
 }
 export function visitorEnabled() {
   if (env.MOCK_ONLY === "true") return false;
-  return (
-    local() || redisReady() || env.VISITOR_PLATFORM_LIMIT_CONFIRMED === "true"
-  );
+  const config = redisConfig();
+  return config !== undefined
+    ? !!config
+    : local() || env.VISITOR_PLATFORM_LIMIT_CONFIRMED === "true";
 }
 export function sharedKey() {
   if (env.MOCK_ONLY === "true") return "";
+  const config = redisConfig();
   const key = env.TELEGRAPH_API_KEY?.trim() ?? "";
   return env.SHARED_DEMO_ENABLED === "true" &&
     validKey(key) &&
-    (redisReady() || local())
+    (config !== undefined ? !!config : local())
     ? key
     : "";
 }
@@ -63,21 +75,25 @@ for i,key in ipairs(KEYS) do
  end
 end
 return left`;
-async function redis(command: (string | number)[]) {
+async function redis(
+  connection: RedisConnection,
+  command: (string | number)[],
+) {
   try {
-    const res = await fetch(env.UPSTASH_REDIS_REST_URL!, {
+    const res = await fetch(connection.url, {
       method: "POST",
       redirect: "error",
       cache: "no-store",
       signal: AbortSignal.timeout(2500),
       headers: {
-        Authorization: "Bearer " + env.UPSTASH_REDIS_REST_TOKEN,
+        Authorization: "Bearer " + connection.token,
         "Content-Type": "application/json",
       },
       body: JSON.stringify(command),
     });
     const data = await res.json();
-    if (!res.ok || data.error || typeof data.result !== "number") throw Error();
+    if (!res.ok || data.error || !Number.isSafeInteger(data.result))
+      throw Error();
     return data.result as number;
   } catch {
     throw new Problem("Quota service unavailable. No ask sent.", 503);
@@ -136,10 +152,12 @@ export async function reserve(req: Request, shared: boolean) {
     "Request or concurrency limit reached. Wait for quota to reset.",
     429,
   );
-  if (redisReady()) {
+  const config = redisConfig();
+  if (config === null) throw new Problem("Invalid quota configuration", 503);
+  if (config) {
     const keys = rules.map(([key]) => "{playground}:" + key),
       token = randomUUID();
-    const remaining = await redis([
+    const remaining = await redis(config, [
       "EVAL",
       reserveScript,
       keys.length,
@@ -154,7 +172,7 @@ export async function reserve(req: Request, shared: boolean) {
       remaining,
       release: async () => {
         if (shared)
-          await redis([
+          await redis(config, [
             "EVAL",
             "for _,k in ipairs(KEYS) do redis.call('ZREM',k,ARGV[1]) end return 1",
             2,
