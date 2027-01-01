@@ -416,11 +416,40 @@ describe("Marketplace Redis", () => {
     },
   );
 
+  it("dispatches ten visitor asks, blocks the eleventh and leaves Mock available", async () => {
+    for (let result = 9; result >= 0; result--) {
+      fake
+        .mockResolvedValueOnce(Response.json({ result }))
+        .mockResolvedValueOnce(Response.json({ result: { result: "ok" } }));
+      await expect(visitor()).resolves.toMatchObject({ mode: "visitor" });
+    }
+    fake.mockResolvedValueOnce(Response.json({ result: -1 }));
+    await expect(visitor()).rejects.toMatchObject({ status: 429 });
+    await expect(ask(post())).resolves.toMatchObject({ mode: "mock" });
+    expect(fake).toHaveBeenCalledTimes(21);
+  });
+
+  it("keeps shared quota independent of the visitor ceiling", async () => {
+    vi.stubEnv("SHARED_DEMO_ENABLED", "true");
+    vi.stubEnv("SHARED_LIMIT_PER_IP_MINUTE", "15");
+    vi.stubEnv("SHARED_LIMIT_PER_IP_DAY", "20");
+    vi.stubEnv("SHARED_LIMIT_GLOBAL_DAY", "50");
+    fake
+      .mockResolvedValueOnce(Response.json({ result: 14 }))
+      .mockResolvedValueOnce(Response.json({ result: 1 }));
+    const quota = await reserve(post(), true);
+    expect(quota.remaining).toBe(14);
+    await quota.release();
+    expect(fake).toHaveBeenCalledTimes(2);
+  });
+
   it.each([
     ["network failure", undefined, 503],
     ["HTTP error", Response.json({ result: 9 }, { status: 500 }), 503],
     ["Redis error", Response.json({ error: "failed" }), 503],
     ["invalid count", Response.json({ result: 0.5 }), 503],
+    ["remainder 10", Response.json({ result: 10 }), 503],
+    ["remainder -2", Response.json({ result: -2 }), 503],
     ["quota exhausted", Response.json({ result: -1 }), 429],
   ] as const)("blocks visitor dispatch on %s", async (_, response, status) => {
     vi.stubEnv("VISITOR_PLATFORM_LIMIT_CONFIRMED", "true");
