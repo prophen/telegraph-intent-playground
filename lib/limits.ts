@@ -129,6 +129,7 @@ async function visitorSlot(ip: string, minute: number) {
   }
 }
 const memory = new Map<string, { count: number; expiry: number }>();
+const visitorLimit = 10;
 export async function reserve(req: Request, shared: boolean) {
   const time = Date.now(),
     minute = Math.floor(time / 60000),
@@ -147,7 +148,7 @@ export async function reserve(req: Request, shared: boolean) {
         ["busy:" + id, 1, 0],
         ["busy", 3, 0],
       ]
-    : [[id + ":visitor" + minute, 10, 65]];
+    : [[id + ":visitor" + minute, visitorLimit, 65]];
   const blocked = new Problem(
     "Request or concurrency limit reached. Wait for quota to reset.",
     429,
@@ -167,6 +168,8 @@ export async function reserve(req: Request, shared: boolean) {
       ...rules.map(([, n, t]) => (t ? "r" : "c") + n),
       ...rules.map((r) => r[2]),
     ]);
+    if (!shared && (remaining < -1 || remaining >= visitorLimit))
+      throw new Problem("Quota service unavailable. No ask sent.", 503);
     if (remaining < 0) throw blocked;
     return {
       remaining,
